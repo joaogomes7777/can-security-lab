@@ -1,4 +1,5 @@
 #include "can_socket.hpp"
+#include "obd.hpp"
 #include "signals.hpp"
 
 #include <algorithm>
@@ -7,7 +8,6 @@
 #include <csignal>
 #include <cstdint>
 #include <iostream>
-#include <thread>
 
 namespace {
 
@@ -28,6 +28,16 @@ void simulate(VehicleState& state, double t_s) {
     state.door_open[0] = state.speed_kmh < 1.0;
 }
 
+void send_periodic(CanSocket& bus, const VehicleState& state,
+                   std::uint8_t& counter, long tick) {
+    bus.send(encode_heartbeat(counter++));
+    bus.send(encode_vehicle_speed(state));
+    bus.send(encode_engine_data(state));
+    if (tick % kDoorEveryTicks == 0) {
+        bus.send(encode_door_status(state));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -38,6 +48,13 @@ int main(int argc, char* argv[]) {
 
     try {
         CanSocket bus(ifname);
+
+        // Only diagnostic requests reach this socket; everything else is
+        // dropped by the kernel. The mask also requires a standard data frame.
+        constexpr canid_t kMask = CAN_SFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
+        bus.set_filters({{obd::kFunctionalRequestId, kMask},
+                         {obd::kPhysicalRequestId, kMask}});
+
         std::cout << "ECU running on " << ifname << " (Ctrl+C to stop)\n";
 
         VehicleState state;
@@ -46,18 +63,24 @@ int main(int argc, char* argv[]) {
         auto next = std::chrono::steady_clock::now();
 
         while (g_running) {
-            simulate(state, static_cast<double>(tick) * 0.1);
+            const auto now = std::chrono::steady_clock::now();
 
-            bus.send(encode_heartbeat(counter++));
-            bus.send(encode_vehicle_speed(state));
-            bus.send(encode_engine_data(state));
-            if (tick % kDoorEveryTicks == 0) {
-                bus.send(encode_door_status(state));
+            // Time for the periodic frames?
+            if (now >= next) {
+                simulate(state, static_cast<double>(tick) * 0.1);
+                send_periodic(bus, state, counter, tick);
+                ++tick;
+                next += kTick;
+                continue;
             }
 
-            ++tick;
-            next += kTick;
-            std::this_thread::sleep_until(next);
+            // Otherwise, listen for requests until the next tick is due.
+            const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now);
+            if (const auto request = bus.receive(wait)) {
+                if (const auto response = obd::handle_request(*request, state)) {
+                    bus.send(*response);
+                }
+            }
         }
         std::cout << "\nECU stopped.\n";
     } catch (const std::exception& e) {
