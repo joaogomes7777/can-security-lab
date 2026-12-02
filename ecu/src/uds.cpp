@@ -18,6 +18,8 @@ Bytes negative_response(std::uint8_t sid, std::uint8_t code) {
     return {kNegativeResponse, sid, code};
 }
 
+Server::Server() : rng_(std::random_device{}()) {}
+
 std::optional<Bytes> Server::handle(const Bytes& request, Clock::time_point now) {
     if (request.empty()) {
         return std::nullopt;
@@ -30,6 +32,10 @@ std::optional<Bytes> Server::handle(const Bytes& request, Clock::time_point now)
             return session_control(request);
         case kSidReadDataById:
             return read_data_by_id(request);
+        case kSidSecurityAccess:
+            return security_access(request, now);
+        case kSidWriteDataById:
+            return write_data_by_id(request);
         case kSidTesterPresent:
             return tester_present(request);
         default:
@@ -40,9 +46,15 @@ std::optional<Bytes> Server::handle(const Bytes& request, Clock::time_point now)
 bool Server::tick(Clock::time_point now) {
     if (session_ != Session::Default && now - last_request_ > kS3Timeout) {
         session_ = Session::Default;
+        lock();
         return true;
     }
     return false;
+}
+
+void Server::lock() {
+    unlocked_ = false;
+    pending_seed_.reset();
 }
 
 // 10 xx: DiagnosticSessionControl
@@ -63,6 +75,8 @@ std::optional<Bytes> Server::session_control(const Bytes& request) {
         default:
             return negative_response(kSidSessionControl, nrc::kSubFunctionNotSupported);
     }
+    lock();  // every session change drops the security unlock
+
     if (suppress) {
         return std::nullopt;
     }
@@ -94,6 +108,87 @@ Bytes Server::read_data_by_id(const Bytes& request) const {
         default:
             return negative_response(kSidReadDataById, nrc::kRequestOutOfRange);
     }
+}
+
+// 27 01: requestSeed  |  27 02 KK KK: sendKey
+Bytes Server::security_access(const Bytes& request, Clock::time_point now) {
+    if (session_ == Session::Default) {
+        return negative_response(kSidSecurityAccess, nrc::kServiceNotSupportedInSession);
+    }
+    if (request.size() < 2) {
+        return negative_response(kSidSecurityAccess, nrc::kIncorrectLength);
+    }
+    if (now < locked_until_) {
+        return negative_response(kSidSecurityAccess, nrc::kTimeDelayNotExpired);
+    }
+
+    const std::uint8_t sub = request[1];
+
+    if (sub == 0x01) {  // requestSeed
+        if (request.size() != 2) {
+            return negative_response(kSidSecurityAccess, nrc::kIncorrectLength);
+        }
+        if (unlocked_) {
+            return Bytes{positive(kSidSecurityAccess), 0x01, 0x00, 0x00};  // 0000 = already unlocked
+        }
+        std::uniform_int_distribution<int> dist(1, 0xFFFF);  // never 0
+        const auto seed = static_cast<std::uint16_t>(dist(rng_));
+        pending_seed_ = seed;
+        return Bytes{positive(kSidSecurityAccess), 0x01,
+                     static_cast<std::uint8_t>(seed >> 8),
+                     static_cast<std::uint8_t>(seed & 0xFF)};
+    }
+
+    if (sub == 0x02) {  // sendKey
+        if (request.size() != 4) {
+            return negative_response(kSidSecurityAccess, nrc::kIncorrectLength);
+        }
+        if (!pending_seed_) {
+            return negative_response(kSidSecurityAccess, nrc::kRequestSequenceError);
+        }
+        const auto key = static_cast<std::uint16_t>((request[2] << 8) | request[3]);
+        const auto expected = static_cast<std::uint16_t>(*pending_seed_ ^ kSecuritySecret);
+        pending_seed_.reset();  // a seed can be used only once
+
+        if (key == expected) {
+            unlocked_ = true;
+            failed_attempts_ = 0;
+            return Bytes{positive(kSidSecurityAccess), 0x02};
+        }
+        if (++failed_attempts_ >= kMaxKeyAttempts) {
+            failed_attempts_ = 0;
+            locked_until_ = now + kLockoutDelay;
+            return negative_response(kSidSecurityAccess, nrc::kExceededAttempts);
+        }
+        return negative_response(kSidSecurityAccess, nrc::kInvalidKey);
+    }
+
+    return negative_response(kSidSecurityAccess, nrc::kSubFunctionNotSupported);
+}
+
+// 2E DID_hi DID_lo data...: WriteDataByIdentifier (only the odometer)
+Bytes Server::write_data_by_id(const Bytes& request) {
+    if (session_ == Session::Default) {
+        return negative_response(kSidWriteDataById, nrc::kServiceNotSupportedInSession);
+    }
+    if (request.size() < 3) {
+        return negative_response(kSidWriteDataById, nrc::kIncorrectLength);
+    }
+    const auto did = static_cast<std::uint16_t>((request[1] << 8) | request[2]);
+    if (did != kDidOdometer) {
+        return negative_response(kSidWriteDataById, nrc::kRequestOutOfRange);
+    }
+    if (!unlocked_) {
+        return negative_response(kSidWriteDataById, nrc::kSecurityAccessDenied);
+    }
+    if (request.size() != 7) {  // SID + 2 DID + 4 data bytes
+        return negative_response(kSidWriteDataById, nrc::kIncorrectLength);
+    }
+    odometer_km_ = (static_cast<std::uint32_t>(request[3]) << 24) |
+                   (static_cast<std::uint32_t>(request[4]) << 16) |
+                   (static_cast<std::uint32_t>(request[5]) << 8) |
+                   static_cast<std::uint32_t>(request[6]);
+    return Bytes{positive(kSidWriteDataById), request[1], request[2]};
 }
 
 // 3E 00: TesterPresent ("I'm still here")

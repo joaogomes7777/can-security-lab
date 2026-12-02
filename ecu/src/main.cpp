@@ -130,7 +130,11 @@ int main(int argc, char* argv[]) {
                 if (!request) {
                     continue;
                 }
-                std::cout << "diag req : " << to_hex(*request) << '\n';
+                // Silent keep-alive (3E 80) every 2 s: don't flood the log.
+                const bool keep_alive = (*request == std::vector<std::uint8_t>{0x3E, 0x80});
+                if (!keep_alive) {
+                    std::cout << "diag req : " << to_hex(*request) << '\n';
+                }
                 const auto response =
                     handle_diagnostic(*request, uds_server, state, Clock::now());
                 if (response) {
