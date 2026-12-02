@@ -72,7 +72,7 @@ def main() -> None:
     while True:
         try:
             line = input("uds> ").strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             break
         if line.lower() in ("q", "quit", "exit"):
             break
