@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Tiny interactive UDS / OBD-II client over a kernel ISO-TP socket.
+
+Type a request in hex (e.g. "22 F1 90") and see the decoded response.
+"""
+
+import socket
+import sys
+
+NRC_NAMES = {
+    0x11: "serviceNotSupported",
+    0x12: "subFunctionNotSupported",
+    0x13: "incorrectMessageLengthOrInvalidFormat",
+    0x22: "conditionsNotCorrect",
+    0x24: "requestSequenceError",
+    0x31: "requestOutOfRange",
+    0x33: "securityAccessDenied",
+    0x35: "invalidKey",
+    0x36: "exceededNumberOfAttempts",
+    0x37: "requiredTimeDelayNotExpired",
+    0x7F: "serviceNotSupportedInActiveSession",
+}
+
+
+def describe(response: bytes) -> str:
+    if len(response) >= 3 and response[0] == 0x7F:
+        name = NRC_NAMES.get(response[2], "unknown NRC")
+        return f"NEGATIVE to service {response[1]:02X}: {name}"
+    if response and response[0] >= 0x40:
+        text = response[3:].decode("ascii", errors="replace") if response[0] == 0x62 else ""
+        extra = f'  "{text}"' if text.isprintable() and text else ""
+        return f"POSITIVE to service {response[0] - 0x40:02X}{extra}"
+    return ""
+
+
+def main() -> None:
+    iface = sys.argv[1] if len(sys.argv) > 1 else "vcan0"
+    sock = socket.socket(socket.AF_CAN, socket.SOCK_DGRAM, socket.CAN_ISOTP)
+    sock.bind((iface, 0x7E8, 0x7E0))  # (interface, rx_id, tx_id)
+    sock.settimeout(1.0)
+    print(f"UDS client on {iface}: tx 0x7E0, rx 0x7E8. Type hex, or 'q' to quit.")
+
+    while True:
+        try:
+            line = input("uds> ").strip()
+        except EOFError:
+            break
+        if line.lower() in ("q", "quit", "exit"):
+            break
+        if not line:
+            continue
+        try:
+            request = bytes.fromhex(line)
+        except ValueError:
+            print("  please type hex bytes, e.g. 22 F1 90")
+            continue
+
+        sock.send(request)
+        try:
+            response = sock.recv(4095)
+        except socket.timeout:
+            print("  (no response)")
+            continue
+        print(f"  {response.hex(' ').upper()}")
+        print(f"  {describe(response)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -8,8 +8,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(ecu
     src/main.cpp
     src/can_socket.cpp
+    src/isotp_socket.cpp
     src/signals.cpp
     src/obd.cpp
+    src/uds.cpp
 )
 target_include_directories(ecu PRIVATE include)
 target_compile_options(ecu PRIVATE -Wall -Wextra -Wpedantic)

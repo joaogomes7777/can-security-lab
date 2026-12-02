@@ -1,19 +1,28 @@
 #include "can_socket.hpp"
+#include "isotp_socket.hpp"
 #include "obd.hpp"
 #include "signals.hpp"
+#include "uds.hpp"
+
+#include <poll.h>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
+#include <string>
 
 namespace {
 
 volatile std::sig_atomic_t g_running = 1;
 void on_signal(int) { g_running = 0; }
 
+using Clock = std::chrono::steady_clock;
 constexpr auto kTick = std::chrono::milliseconds(100);
 constexpr int kDoorEveryTicks = 5;  // 5 x 100 ms = 500 ms
 
@@ -38,6 +47,26 @@ void send_periodic(CanSocket& bus, const VehicleState& state,
     }
 }
 
+std::string to_hex(const std::vector<std::uint8_t>& bytes) {
+    std::string out;
+    char buf[4];
+    for (const auto b : bytes) {
+        std::snprintf(buf, sizeof(buf), "%02X ", b);
+        out += buf;
+    }
+    return out;
+}
+
+// Diagnostic dispatcher: service 0x01 is OBD-II, everything else is UDS.
+std::optional<std::vector<std::uint8_t>> handle_diagnostic(
+    const std::vector<std::uint8_t>& request, uds::Server& uds_server,
+    const VehicleState& state, Clock::time_point now) {
+    if (!request.empty() && request[0] == obd::kServiceCurrentData) {
+        return obd::handle_service01(request, state);
+    }
+    return uds_server.handle(request, now);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -47,38 +76,66 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, on_signal);
 
     try {
+        // Raw socket: only for the periodic frames. An empty filter list
+        // tells the kernel to deliver nothing to it.
         CanSocket bus(ifname);
+        bus.set_filters({});
 
-        // Only diagnostic requests reach this socket; everything else is
-        // dropped by the kernel. The mask also requires a standard data frame.
-        constexpr canid_t kMask = CAN_SFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
-        bus.set_filters({{obd::kFunctionalRequestId, kMask},
-                         {obd::kPhysicalRequestId, kMask}});
+        // ISO-TP sockets: the kernel reassembles diagnostic messages for us.
+        // Physical (0x7E0) and functional (0x7DF) requests, answers on 0x7E8.
+        IsoTpSocket diag_physical(ifname, obd::kPhysicalRequestId, obd::kResponseId);
+        IsoTpSocket diag_functional(ifname, obd::kFunctionalRequestId, obd::kResponseId);
+        std::array<IsoTpSocket*, 2> diag_sockets{&diag_physical, &diag_functional};
 
         std::cout << "ECU running on " << ifname << " (Ctrl+C to stop)\n";
 
         VehicleState state;
+        uds::Server uds_server;
         std::uint8_t counter = 0;
         long tick = 0;
-        auto next = std::chrono::steady_clock::now();
+        auto next = Clock::now();
 
         while (g_running) {
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = Clock::now();
 
             // Time for the periodic frames?
             if (now >= next) {
                 simulate(state, static_cast<double>(tick) * 0.1);
                 send_periodic(bus, state, counter, tick);
+                if (uds_server.tick(now)) {
+                    std::cout << "S3 timeout -> back to default session\n";
+                }
                 ++tick;
                 next += kTick;
                 continue;
             }
 
-            // Otherwise, listen for requests until the next tick is due.
+            // Otherwise, wait for a diagnostic request until the next tick.
+            std::array<pollfd, 2> fds{};
+            for (std::size_t i = 0; i < fds.size(); ++i) {
+                fds[i].fd = diag_sockets[i]->fd();
+                fds[i].events = POLLIN;
+            }
             const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now);
-            if (const auto request = bus.receive(wait)) {
-                if (const auto response = obd::handle_request(*request, state)) {
-                    bus.send(*response);
+            const int ready = ::poll(fds.data(), fds.size(), static_cast<int>(wait.count()));
+            if (ready <= 0) {
+                continue;  // timeout, or interrupted by Ctrl+C (EINTR)
+            }
+
+            for (std::size_t i = 0; i < fds.size(); ++i) {
+                if ((fds[i].revents & POLLIN) == 0) {
+                    continue;
+                }
+                const auto request = diag_sockets[i]->receive();
+                if (!request) {
+                    continue;
+                }
+                std::cout << "diag req : " << to_hex(*request) << '\n';
+                const auto response =
+                    handle_diagnostic(*request, uds_server, state, Clock::now());
+                if (response) {
+                    std::cout << "diag resp: " << to_hex(*response) << '\n';
+                    diag_sockets[i]->send(*response);
                 }
             }
         }
