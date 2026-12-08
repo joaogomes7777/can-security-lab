@@ -19,6 +19,8 @@ public:
     CanSocket(const CanSocket&) = delete;
     CanSocket& operator=(const CanSocket&) = delete;
 
+    int fd() const { return fd_; }
+
     void send(const can_frame& frame);
 
     // Waits up to `timeout` for one frame.

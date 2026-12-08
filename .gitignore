@@ -1,4 +1,1 @@
-build/
-__pycache__/
-.venv/
-.vscode/
+tools/.door_counter

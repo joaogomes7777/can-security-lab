@@ -1,4 +1,5 @@
 #include "can_socket.hpp"
+#include "door.hpp"
 #include "isotp_socket.hpp"
 #include "obd.hpp"
 #include "signals.hpp"
@@ -8,7 +9,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -26,14 +27,14 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kTick = std::chrono::milliseconds(100);
 constexpr int kDoorEveryTicks = 5;  // 5 x 100 ms = 500 ms
 
-// A simple "drive cycle": speed goes 0 -> 120 -> 0 km/h every 20 s,
-// the engine warms up, and the driver door opens when the car is stopped.
+// Drive cycle: speed 0 -> 120 -> 0 km/h every 20 s, engine warms up, the
+// driver door opens when stopped. Lock state is now driven by door commands,
+// not by speed, so we can attack and defend it.
 void simulate(VehicleState& state, double t_s) {
     constexpr double kPi = 3.14159265358979323846;
     state.speed_kmh = 60.0 - 60.0 * std::cos(2.0 * kPi * t_s / 20.0);
     state.engine_rpm = 800.0 + 25.0 * state.speed_kmh;
     state.coolant_c = std::min(90.0, 20.0 + 0.5 * t_s);
-    state.locked = state.speed_kmh > 5.0;
     state.door_open[0] = state.speed_kmh < 1.0;
 }
 
@@ -57,7 +58,6 @@ std::string to_hex(const std::vector<std::uint8_t>& bytes) {
     return out;
 }
 
-// Diagnostic dispatcher: service 0x01 is OBD-II, everything else is UDS.
 std::optional<std::vector<std::uint8_t>> handle_diagnostic(
     const std::vector<std::uint8_t>& request, uds::Server& uds_server,
     const VehicleState& state, Clock::time_point now) {
@@ -65,6 +65,23 @@ std::optional<std::vector<std::uint8_t>> handle_diagnostic(
         return obd::handle_service01(request, state);
     }
     return uds_server.handle(request, now);
+}
+
+void handle_door(const can_frame& frame, door::Controller& ctrl) {
+    const canid_t id = frame.can_id & CAN_SFF_MASK;
+    door::Result r{false, "ignored"};
+    if (id == door::kPlainCmdId) {
+        r = ctrl.handle_plain(frame);
+    } else if (id == door::kSecureCmdId) {
+        r = ctrl.handle_secure(frame);
+    } else {
+        return;
+    }
+    std::cout << "door 0x" << std::hex << id << std::dec
+              << (frame.data[0] == door::kCmdUnlock ? " UNLOCK" : " LOCK")
+              << " -> " << (r.accepted ? "ACCEPTED" : "REJECTED")
+              << " (" << r.reason << "); now "
+              << (ctrl.locked() ? "LOCKED" : "UNLOCKED") << "\n";
 }
 
 }  // namespace
@@ -76,13 +93,14 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, on_signal);
 
     try {
-        // Raw socket: only for the periodic frames. An empty filter list
-        // tells the kernel to deliver nothing to it.
         CanSocket bus(ifname);
-        bus.set_filters({});
+        bus.set_filters({});  // this socket only sends
 
-        // ISO-TP sockets: the kernel reassembles diagnostic messages for us.
-        // Physical (0x7E0) and functional (0x7DF) requests, answers on 0x7E8.
+        // A separate raw socket receives ONLY the door command IDs.
+        CanSocket cmd(ifname);
+        constexpr canid_t kMask = CAN_SFF_MASK;
+        cmd.set_filters({{door::kPlainCmdId, kMask}, {door::kSecureCmdId, kMask}});
+
         IsoTpSocket diag_physical(ifname, obd::kPhysicalRequestId, obd::kResponseId);
         IsoTpSocket diag_functional(ifname, obd::kFunctionalRequestId, obd::kResponseId);
         std::array<IsoTpSocket*, 2> diag_sockets{&diag_physical, &diag_functional};
@@ -91,6 +109,7 @@ int main(int argc, char* argv[]) {
 
         VehicleState state;
         uds::Server uds_server;
+        door::Controller doors;
         std::uint8_t counter = 0;
         long tick = 0;
         auto next = Clock::now();
@@ -98,9 +117,9 @@ int main(int argc, char* argv[]) {
         while (g_running) {
             const auto now = Clock::now();
 
-            // Time for the periodic frames?
             if (now >= next) {
                 simulate(state, static_cast<double>(tick) * 0.1);
+                state.locked = doors.locked();  // reflect the door lock state
                 send_periodic(bus, state, counter, tick);
                 if (uds_server.tick(now)) {
                     std::cout << "S3 timeout -> back to default session\n";
@@ -110,19 +129,21 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            // Otherwise, wait for a diagnostic request until the next tick.
-            std::array<pollfd, 2> fds{};
-            for (std::size_t i = 0; i < fds.size(); ++i) {
-                fds[i].fd = diag_sockets[i]->fd();
-                fds[i].events = POLLIN;
+            // Wait for a diagnostic request OR a door command until the next tick.
+            std::array<pollfd, 3> fds{};
+            fds[0].fd = diag_physical.fd();
+            fds[1].fd = diag_functional.fd();
+            fds[2].fd = cmd.fd();
+            for (auto& p : fds) {
+                p.events = POLLIN;
             }
             const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now);
             const int ready = ::poll(fds.data(), fds.size(), static_cast<int>(wait.count()));
             if (ready <= 0) {
-                continue;  // timeout, or interrupted by Ctrl+C (EINTR)
+                continue;
             }
 
-            for (std::size_t i = 0; i < fds.size(); ++i) {
+            for (std::size_t i = 0; i < 2; ++i) {
                 if ((fds[i].revents & POLLIN) == 0) {
                     continue;
                 }
@@ -130,8 +151,8 @@ int main(int argc, char* argv[]) {
                 if (!request) {
                     continue;
                 }
-                // Silent keep-alive (3E 80) every 2 s: don't flood the log.
-                const bool keep_alive = (*request == std::vector<std::uint8_t>{0x3E, 0x80});
+                const bool keep_alive =
+                    (*request == std::vector<std::uint8_t>{0x3E, 0x80});
                 if (!keep_alive) {
                     std::cout << "diag req : " << to_hex(*request) << '\n';
                 }
@@ -140,6 +161,12 @@ int main(int argc, char* argv[]) {
                 if (response) {
                     std::cout << "diag resp: " << to_hex(*response) << '\n';
                     diag_sockets[i]->send(*response);
+                }
+            }
+
+            if (fds[2].revents & POLLIN) {
+                if (const auto frame = cmd.receive(std::chrono::milliseconds(0))) {
+                    handle_door(*frame, doors);
                 }
             }
         }
