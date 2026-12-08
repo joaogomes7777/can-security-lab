@@ -1,6 +1,7 @@
 #include "uds.hpp"
 
 #include <string>
+#include <cstring>
 
 namespace uds {
 namespace {
@@ -38,6 +39,12 @@ std::optional<Bytes> Server::handle(const Bytes& request, Clock::time_point now)
             return write_data_by_id(request);
         case kSidTesterPresent:
             return tester_present(request);
+#ifdef CANLAB_VULNERABLE
+        case kSidReadMemByIndex:
+            return read_memory_by_index(request);
+        case kSidDiagEcho:
+            return diag_echo(request);
+#endif
         default:
             return negative_response(sid, nrc::kServiceNotSupported);
     }
@@ -205,5 +212,41 @@ std::optional<Bytes> Server::tester_present(const Bytes& request) {
     }
     return Bytes{positive(kSidTesterPresent), 0x00};
 }
+
+
+#ifdef CANLAB_VULNERABLE
+
+// 23 <index>: read a byte from a small calibration table.
+// BUG (planted): the index from the request is used WITHOUT a bounds check,
+// so a large index reads past the end of the array (global-buffer-overflow).
+Bytes Server::read_memory_by_index(const Bytes& request) {
+    if (request.size() != 2) {
+        return negative_response(kSidReadMemByIndex, nrc::kIncorrectLength);
+    }
+    // 4-byte calibration table on the heap.
+    auto* calibration = new std::uint8_t[4]{0x11, 0x22, 0x33, 0x44};
+    const std::uint8_t index = request[1];           // attacker-controlled
+    const std::uint8_t value = calibration[index];   // <-- no bounds check!
+    delete[] calibration;
+    return Bytes{static_cast<std::uint8_t>(kSidReadMemByIndex + kPositiveOffset),
+                 index, value};
+}
+
+// BF <len> <bytes...>: echo the first <len> bytes back.
+// BUG (planted): <len> from the request is trusted and used to copy into a
+// fixed 4-byte heap buffer, overflowing it when len > 4 (heap-buffer-overflow).
+Bytes Server::diag_echo(const Bytes& request) {
+    if (request.size() < 2) {
+        return negative_response(kSidDiagEcho, nrc::kIncorrectLength);
+    }
+    const std::uint8_t len = request[1];          // attacker-controlled
+    auto* buffer = new std::uint8_t[4];
+    std::memcpy(buffer, request.data() + 2, len); // <-- overflow when len > 4!
+    Bytes out{static_cast<std::uint8_t>(kSidDiagEcho + kPositiveOffset)};
+    out.insert(out.end(), buffer, buffer + 4);
+    delete[] buffer;
+    return out;
+}
+#endif
 
 }  // namespace uds

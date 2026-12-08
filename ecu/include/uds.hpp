@@ -18,6 +18,10 @@ constexpr std::uint8_t kSidReadDataById = 0x22;
 constexpr std::uint8_t kSidSecurityAccess = 0x27;
 constexpr std::uint8_t kSidWriteDataById = 0x2E;
 constexpr std::uint8_t kSidTesterPresent = 0x3E;
+#ifdef CANLAB_VULNERABLE
+constexpr std::uint8_t kSidReadMemByIndex = 0x23;  // (bug) read memory by index
+constexpr std::uint8_t kSidDiagEcho = 0xBF;        // (bug) echo payload
+#endif
 constexpr std::uint8_t kNegativeResponse = 0x7F;
 constexpr std::uint8_t kPositiveOffset = 0x40;
 constexpr std::uint8_t kSuppressPositiveResponse = 0x80;  // bit 7 of a sub-function
@@ -73,6 +77,10 @@ private:
     Bytes write_data_by_id(const Bytes& request);
     std::optional<Bytes> tester_present(const Bytes& request);
     void lock();  // forget the unlock and any pending seed
+#ifdef CANLAB_VULNERABLE
+    Bytes read_memory_by_index(const Bytes& request);  // BUG: planted on purpose
+    Bytes diag_echo(const Bytes& request);             // BUG: planted on purpose
+#endif
 
     Session session_ = Session::Default;
     Clock::time_point last_request_{};
