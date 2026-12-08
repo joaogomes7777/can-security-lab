@@ -97,7 +97,7 @@ def save_crash(data: bytes, n: int):
     path = os.path.join(CRASH_DIR, f"crash_{n:04d}.bin")
     with open(path, "wb") as fh:
         fh.write(data)
-    print(f"  [!] CRASH on input {data.hex(' ')}  -> saved {path}")
+    print(f"  [!] CRASH on input {data.hex(' ')}  -> saved {os.path.relpath(path)}")
 
 
 def main():
