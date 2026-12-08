@@ -54,7 +54,7 @@ def test_sniffing_recovers_the_secret(diag):
     assert secret == SECURITY_SECRET
 
 
-def test_attacker_unlocks_with_recovered_secret():
+def test_attacker_unlocks_with_recovered_secret(ecu):
     """With the secret, an attacker unlocks using any fresh seed."""
     attacker = Diag()
     try:
