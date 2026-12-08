@@ -134,3 +134,72 @@ def test_spoofing_detected_by_ids_live(ecu):
         spoofer.wait()
 
     assert any(a[0] == 0x123 for a in alarms), f"IDS missed the spoof: {alarms}"
+
+
+# --- Attack 3: replay and spoof the door command (SecOC defeats both) ---
+
+import os as _os
+import sys
+import time as _t
+
+import can as _can
+
+sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), "..", "tools"))
+import secoc as _secoc  # noqa: E402
+
+PLAIN_DOOR_ID = 0x3E0
+SECURE_DOOR_ID = 0x3F0
+
+
+def _send(can_id, payload):
+    s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+    s.bind((IFACE,))
+    data = bytes(payload) + b"\x00" * (8 - len(payload))
+    s.send(struct.pack(CAN_FMT, can_id, len(payload), data))
+    s.close()
+
+
+def _locked(timeout=1.2):
+    bus = _can.Bus(channel=IFACE, interface="socketcan")
+    try:
+        deadline = _t.time() + timeout
+        state = None
+        while _t.time() < deadline:
+            msg = bus.recv(timeout=deadline - _t.time())
+            if msg is not None and msg.arbitration_id == 0x130:
+                state = (msg.data[0] >> 4) & 0x01
+        return state
+    finally:
+        bus.shutdown()
+
+
+def test_replay_plain_door_works(ecu):
+    """The UNAUTHENTICATED command (0x3E0) can be replayed freely."""
+    captured = [0x02]                      # an attacker sniffs this unlock
+    _send(PLAIN_DOOR_ID, captured)
+    _t.sleep(0.2)
+    assert _locked() == 0                  # replaying it unlocks: no protection
+
+
+def test_replay_secure_door_fails(ecu):
+    """A captured SecOC unlock replayed later is rejected (stale counter)."""
+    unlock = _secoc.secure_frame_data(SECURE_DOOR_ID, 0x02, 50)  # counter 50
+    _send(SECURE_DOOR_ID, unlock)          # legitimate unlock
+    _t.sleep(0.2)
+    assert _locked() == 0
+
+    _send(SECURE_DOOR_ID, _secoc.secure_frame_data(SECURE_DOOR_ID, 0x01, 51))  # lock
+    _t.sleep(0.2)
+    assert _locked() == 1
+
+    _send(SECURE_DOOR_ID, unlock)          # REPLAY the old counter-50 unlock
+    _t.sleep(0.2)
+    assert _locked() == 1                  # rejected: car stays locked
+
+
+def test_spoof_secure_door_fails(ecu):
+    """A SecOC unlock with a forged MAC is rejected (no key)."""
+    forged = bytes([0x02, 99, 0xAA, 0xBB, 0xCC])  # fresh counter, wrong MAC
+    _send(SECURE_DOOR_ID, forged)
+    _t.sleep(0.2)
+    assert _locked() == 1                  # rejected: car stays locked
