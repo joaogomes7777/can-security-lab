@@ -54,7 +54,7 @@ def test_sniffing_recovers_the_secret(diag):
     assert secret == SECURITY_SECRET
 
 
-def test_attacker_unlocks_with_recovered_secret(ecu):
+def test_attacker_unlocks_with_recovered_secret():
     """With the secret, an attacker unlocks using any fresh seed."""
     attacker = Diag()
     try:
@@ -81,3 +81,56 @@ def test_naive_key_replay_fails(diag):
     diag.request([0x27, 0x01])
     resp = diag.request([0x27, 0x02, key1 >> 8, key1 & 0xFF])
     assert resp == bytes([0x7F, 0x27, 0x35])  # invalidKey
+
+
+# --- Attack 2: spoofing the speed, and detecting it with a frequency IDS ---
+
+import importlib.util
+import subprocess
+import time as _time
+
+from conftest import REPO_ROOT
+
+
+def _load(module_name, relpath):
+    spec = importlib.util.spec_from_file_location(module_name, REPO_ROOT / relpath)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_ids_logic_flags_flood_and_unknown():
+    """Deterministic: the IDS flags a doubled rate and an unknown ID,
+    and does not false-alarm on normal jitter."""
+    ids_mod = _load("ids", "defender/ids.py")
+    ids = ids_mod.FrequencyIDS(tolerance=1.5)
+    ids.learn({0x100: 10.0, 0x123: 10.0, 0x124: 10.0, 0x130: 2.0})
+
+    flagged = {a[0] for a in ids.check(
+        {0x100: 10.0, 0x123: 20.0, 0x124: 10.0, 0x130: 2.0, 0x456: 33.0})}
+    assert 0x123 in flagged          # spoofer doubled its rate
+    assert 0x456 in flagged          # a brand-new ID appeared
+
+    assert ids.check({0x100: 10.0, 0x123: 10.5, 0x124: 9.8, 0x130: 2.0}) == []
+
+
+def test_spoofing_detected_by_ids_live(ecu):
+    """End to end on the bus: learn, start the spoofer, detect 0x123."""
+    ids_mod = _load("ids", "defender/ids.py")
+    ids = ids_mod.FrequencyIDS(tolerance=1.5)
+
+    ids.learn(ids_mod.count_rates(IFACE, 2.0))      # ECU only
+    assert 0x123 in ids.baseline
+
+    spoofer = subprocess.Popen(
+        ["python3", str(REPO_ROOT / "attacker" / "spoof_speed.py"),
+         IFACE, "250", "4", "40"],                  # 250 km/h, 4 s, every 40 ms
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        _time.sleep(0.5)                            # let the flood ramp up
+        alarms = ids.check(ids_mod.count_rates(IFACE, 1.5))
+    finally:
+        spoofer.terminate()
+        spoofer.wait()
+
+    assert any(a[0] == 0x123 for a in alarms), f"IDS missed the spoof: {alarms}"
