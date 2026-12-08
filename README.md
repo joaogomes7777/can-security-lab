@@ -23,34 +23,33 @@ tools test it, attack it, defend it and fuzz it. No hardware is needed.
 ## Architecture
 
 ```mermaid
-flowchart LR
-    subgraph ECU["ECU (C++17)"]
-        PER["Periodic frames<br/>0x100 heartbeat, 0x123 speed,<br/>0x124 engine, 0x130 doors"]
-        DIAG["OBD-II + UDS server<br/>(ISO-TP 0x7E0/0x7DF to 0x7E8)"]
-        DOOR["Door controller<br/>0x3E0 plain, 0x3F0 SecOC"]
+flowchart TB
+    subgraph ECU["ECU process (C++17)"]
+        PER["Periodic frames<br/>0x100 heartbeat · 0x123 speed<br/>0x124 engine · 0x130 doors"]
+        DIAG["OBD-II + UDS server<br/>ISO-TP 0x7E0/0x7DF → 0x7E8"]
+        DOOR["Door controller<br/>0x3E0 plain · 0x3F0 SecOC"]
     end
 
     BUS(("vcan0<br/>virtual CAN bus"))
+    DBC[["dbc/vehicle.dbc"]]
 
-    PER --> BUS
-    BUS <--> DIAG
-    BUS --> DOOR
-
-    subgraph PY["Python tooling"]
-        TESTS["pytest suite + CI"]
-        TOOLS["uds_client, door_remote<br/>(legitimate tester / key fob)"]
-        ATK["attacker/<br/>sniff, spoof, replay"]
-        IDS["defender/ids.py"]
-        FUZZ["fuzzer/can_fuzzer.py"]
+    subgraph PY["Python tooling: sees the ECU only through the bus"]
+        TESTS["tests/<br/>pytest + CI"]
+        TOOLS["tools/<br/>tester · key fob"]
+        ATK["attacker/<br/>sniff · spoof · replay"]
+        IDS["defender/<br/>frequency IDS"]
+        FUZZ["fuzzer/<br/>UDS fuzzer"]
     end
 
-    TESTS <--> BUS
-    TOOLS <--> BUS
-    ATK <--> BUS
+    PER --> BUS
+    DIAG <--> BUS
+    DOOR ---|lock / unlock commands| BUS
+    BUS <--> TESTS
+    BUS <--> TOOLS
+    BUS <--> ATK
     BUS --> IDS
-    FUZZ <--> BUS
-
-    DBC[["dbc/vehicle.dbc"]] -.decodes.-> BUS
+    BUS <--> FUZZ
+    DBC -. decodes .- BUS
 ```
 
 Every Python tool sees the ECU exactly as a real tester would: only through
